@@ -234,4 +234,99 @@ namespace MissionPlanner.Maps
             }
         }
     }
+
+    // coloured labelled quad, used to show the SIM (truth) and VIO positions when flying without gps
+    [Serializable]
+    public class GMapMarkerQuadGhost : GMapMarkerBase
+    {
+        [NonSerialized] private Pen pen;
+        [NonSerialized] private Pen penHeading;
+        [NonSerialized] private SolidBrush brush;
+        [NonSerialized] private Font font;
+        private readonly int argb;
+
+        public string Label;
+        public float Heading;
+
+        public GMapMarkerQuadGhost(PointLatLng p, float heading, Color color, string label)
+            : base(p)
+        {
+            Heading = heading;
+            argb = color.ToArgb();
+            Label = label;
+            Size = new Size(70, 70);
+            Offset = new Point(-35, -35);
+        }
+
+        public override void OnRender(IGraphics g)
+        {
+            if (IsHidden)
+                return;
+
+            if (pen == null) pen = new Pen(Color.FromArgb(argb), 3);
+            if (penHeading == null) penHeading = new Pen(Color.FromArgb(argb), 2);
+            if (brush == null) brush = new SolidBrush(Color.FromArgb(argb));
+            if (font == null) font = new Font(FontFamily.GenericMonospace, 10, FontStyle.Bold);
+
+            var temp = g.Transform;
+            g.TranslateTransform(LocalPosition.X, LocalPosition.Y);
+            g.TranslateTransform(-Offset.X, -Offset.Y);
+            g.RotateTransform(-Overlay.Control.Bearing);
+
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+
+            try
+            {
+                g.DrawLine(penHeading, 0.0f, 0.0f,
+                    (float) Math.Cos((Heading - 90) * MathHelper.deg2rad) * 40,
+                    (float) Math.Sin((Heading - 90) * MathHelper.deg2rad) * 40);
+            }
+            catch
+            {
+            }
+
+            // label is drawn before the frame rotation
+            g.DrawString(Label, font, brush, -16, 28);
+
+            try
+            {
+                g.RotateTransform(Heading);
+            }
+            catch
+            {
+            }
+
+            g.DrawArc(pen, 35f - 10 + Offset.X, 12f - 10 + Offset.Y, 20, 20, 0, 360);
+            g.DrawArc(pen, 35f - 10 + Offset.X, 57f - 10 + Offset.Y, 20, 20, 0, 360);
+            g.DrawArc(pen, 57f - 10 + Offset.X, 35f - 10 + Offset.Y, 20, 20, 0, 360);
+            g.DrawArc(pen, 12f - 10 + Offset.X, 35f - 10 + Offset.Y, 20, 20, 0, 360);
+
+            g.DrawArc(pen, 35f - 2.5f + Offset.X, 12f - 2.5f + Offset.Y, 5, 5, 0, 360);
+            g.DrawArc(pen, 35f - 2.5f + Offset.X, 57f - 2.5f + Offset.Y, 5, 5, 0, 360);
+            g.DrawArc(pen, 57f - 2.5f + Offset.X, 35f - 2.5f + Offset.Y, 5, 5, 0, 360);
+            g.DrawArc(pen, 12f - 2.5f + Offset.X, 35f - 2.5f + Offset.Y, 5, 5, 0, 360);
+
+            g.DrawLine(pen, 35 + Offset.X, 12 + Offset.Y, 35 + Offset.X, 35 + Offset.Y);
+            g.DrawLine(pen, 35 + Offset.X, 36 + Offset.Y, 35 + Offset.X, 57 + Offset.Y);
+            g.DrawLine(pen, 57 + Offset.X, 35 + Offset.Y, 12 + Offset.X, 35 + Offset.Y);
+
+            g.FillRectangle(brush, 32 + Offset.X, 30 + Offset.Y, 5, 8);
+
+            g.Transform = temp;
+        }
+
+        public override void Dispose()
+        {
+            pen?.Dispose();
+            pen = null;
+            penHeading?.Dispose();
+            penHeading = null;
+            brush?.Dispose();
+            brush = null;
+            font?.Dispose();
+            font = null;
+
+            base.Dispose();
+        }
+    }
 }

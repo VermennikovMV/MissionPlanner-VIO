@@ -1617,6 +1617,71 @@ namespace MissionPlanner
         [GroupText("Position")] public PointLatLngAlt Location => new PointLatLngAlt(lat, lng, altasl);
         [GroupText("Position")] public PointLatLngAlt TargetLocation { get; set; } = PointLatLngAlt.Zero;
 
+        // gps-denied drift visualisation: SITL truth (SIMSTATE) and VIO position
+
+        private DateTime lastsimstate = DateTime.MinValue;
+        private DateTime lastvio = DateTime.MinValue;
+        private PointLatLngAlt _ekforigin = PointLatLngAlt.Zero;
+
+        [GroupText("SimVIO")]
+        [DisplayText("Sim Latitude (dd)")]
+        public double simlat { get; private set; }
+
+        [GroupText("SimVIO")]
+        [DisplayText("Sim Longitude (dd)")]
+        public double simlng { get; private set; }
+
+        [GroupText("SimVIO")]
+        [DisplayText("Sim Yaw (deg)")]
+        public float simyaw { get; private set; }
+
+        [GroupText("SimVIO")]
+        public bool simstateValid => (simlat != 0 || simlng != 0) && lastsimstate.AddSeconds(5) > DateTime.Now;
+
+        [GroupText("SimVIO")]
+        public PointLatLngAlt SimLocation => new PointLatLngAlt(simlat, simlng);
+
+        [GroupText("SimVIO")]
+        public PointLatLngAlt EkfOrigin
+        {
+            get => _ekforigin;
+            set => _ekforigin = value ?? PointLatLngAlt.Zero;
+        }
+
+        // raw ned meters from the ekf origin
+        private float vio_north;
+        private float vio_east;
+        private float vio_down;
+
+        [GroupText("SimVIO")]
+        [DisplayText("VIO Yaw (deg)")]
+        public float vioyaw { get; private set; }
+
+        [GroupText("SimVIO")]
+        public bool vioValid => lastvio.AddSeconds(5) > DateTime.Now;
+
+        // vio position on the map: ekf origin + north/east offset, Zero until the origin is known
+        [GroupText("SimVIO")]
+        public PointLatLngAlt VioLocation
+        {
+            get
+            {
+                var origin = _ekforigin;
+                if (origin.Lat == 0 && origin.Lng == 0) return PointLatLngAlt.Zero;
+                var loc = origin.gps_offset(vio_east, vio_north);
+                loc.Alt = origin.Alt - vio_down;
+                return loc;
+            }
+        }
+
+        [GroupText("SimVIO")]
+        [DisplayText("VIO Latitude (dd)")]
+        public double violat => VioLocation.Lat;
+
+        [GroupText("SimVIO")]
+        [DisplayText("VIO Longitude (dd)")]
+        public double violng => VioLocation.Lng;
+
         [JsonIgnore]
         [IgnoreDataMember]
         [GroupText("Other")]
@@ -2280,6 +2345,9 @@ namespace MissionPlanner
             if (mavLinkMessage.sysid == parent.sysid && mavLinkMessage.compid == parent.compid
                 || mavLinkMessage.msgid == (uint)MAVLink.MAVLINK_MSG_ID.RADIO // propagate the RADIO/RADIO_STATUS message across all devices on this link
                 || mavLinkMessage.msgid == (uint)MAVLink.MAVLINK_MSG_ID.RADIO_STATUS
+                || ( mavLinkMessage.sysid == parent.sysid                      // vio source sends with the vehicle sysid but its own compid
+                     && (mavLinkMessage.msgid == (uint)MAVLink.MAVLINK_MSG_ID.VISION_POSITION_ESTIMATE
+                         || mavLinkMessage.msgid == (uint)MAVLink.MAVLINK_MSG_ID.ODOMETRY) )
                 || ( mavLinkMessage.sysid == parent.sysid                      // Propagate NAMED_VALUE_FLOAT messages across all components within the same device
                      && mavLinkMessage.msgid == (uint)MAVLink.MAVLINK_MSG_ID.NAMED_VALUE_FLOAT
                      && Settings.Instance.GetBoolean("propagateNamedFloats", true)) )
@@ -2290,17 +2358,52 @@ namespace MissionPlanner
                     case (uint)MAVLink.MAVLINK_MSG_ID.SIMSTATE:
                         {
                             var simstate = mavLinkMessage.ToStructure<MAVLink.mavlink_simstate_t>();
-                            //lat = simstate.lat / 1e7;
-                            //lng = simstate.lng / 1e7;
-                            //roll = (float)(simstate.roll * MathHelper.rad2deg);
-                            //pitch = (float)(simstate.pitch * MathHelper.rad2deg);
-                            //yaw = (float)(simstate.yaw * MathHelper.rad2deg);
-                            //gy = simstate.ygyro;
-                            //gx = simstate.xgyro;
-                            //gz = simstate.zgyro;
-                            //ax = simstate.xacc;
-                            //ay = simstate.yacc;
-                            //az = simstate.zacc;
+                            // true position from SITL, the reference when flying without gps
+                            simlat = simstate.lat / 1e7;
+                            simlng = simstate.lng / 1e7;
+                            simyaw = (float)((simstate.yaw * MathHelper.rad2deg + 360) % 360);
+                            lastsimstate = DateTime.Now;
+                        }
+                        break;
+
+                    case (uint)MAVLink.MAVLINK_MSG_ID.GPS_GLOBAL_ORIGIN:
+                        {
+                            var origin = mavLinkMessage.ToStructure<MAVLink.mavlink_gps_global_origin_t>();
+                            EkfOrigin = new PointLatLngAlt(origin.latitude / 1e7, origin.longitude / 1e7,
+                                origin.altitude / 1000.0);
+                        }
+                        break;
+
+                    case (uint)MAVLink.MAVLINK_MSG_ID.VISION_POSITION_ESTIMATE:
+                        {
+                            var vpe = mavLinkMessage.ToStructure<MAVLink.mavlink_vision_position_estimate_t>();
+                            // local ned relative to the ekf origin
+                            vio_north = vpe.x;
+                            vio_east = vpe.y;
+                            vio_down = vpe.z;
+                            vioyaw = (float)((vpe.yaw * MathHelper.rad2deg + 360) % 360);
+                            lastvio = DateTime.Now;
+                        }
+                        break;
+
+                    case (uint)MAVLink.MAVLINK_MSG_ID.ODOMETRY:
+                        {
+                            var odom = mavLinkMessage.ToStructure<MAVLink.mavlink_odometry_t>();
+                            // accept only frames with ned position semantics: LOCAL_NED and legacy MOCAP/VISION/ESTIM ned
+                            if (odom.frame_id != (byte)MAVLink.MAV_FRAME.LOCAL_NED &&
+                                odom.frame_id != 14 && odom.frame_id != 16 && odom.frame_id != 18)
+                                break;
+                            vio_north = odom.x;
+                            vio_east = odom.y;
+                            vio_down = odom.z;
+                            var q = odom.q;
+                            if (q != null && q.Length == 4)
+                            {
+                                var yawrad = Math.Atan2(2.0 * (q[0] * q[3] + q[1] * q[2]),
+                                    1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]));
+                                vioyaw = (float)((yawrad * MathHelper.rad2deg + 360) % 360);
+                            }
+                            lastvio = DateTime.Now;
                         }
                         break;
 

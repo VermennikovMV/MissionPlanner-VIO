@@ -147,6 +147,10 @@ namespace MissionPlanner.GCSViews
         private Propagation prop;
 
         GMapRoute route;
+        // sim truth and vio tracks (gps-denied drift visualisation)
+        GMapRoute routeSim;
+        GMapRoute routeVio;
+        DateTime lastoriginrequest = DateTime.MinValue;
         GMapOverlay routes;
         GMapOverlay adsbais;
 
@@ -842,6 +846,10 @@ namespace MissionPlanner.GCSViews
                 routes.Dispose();
             if (route != null)
                 route.Dispose();
+            if (routeSim != null)
+                routeSim.Dispose();
+            if (routeVio != null)
+                routeVio.Dispose();
             if (marker != null)
                 marker.Dispose();
             if (aviwriter != null)
@@ -972,6 +980,42 @@ namespace MissionPlanner.GCSViews
             });
         }
 
+        // add or update a sim/vio ghost marker, remove it when the data goes stale
+        private void addOrUpdateGhostMarker(string id, bool valid, PointLatLngAlt pos, float yaw, Color color,
+            string tooltip)
+        {
+            this.BeginInvokeIfRequired(() =>
+            {
+                var existing = routes.Markers.FirstOrDefault(a => id.Equals(a.Tag));
+
+                if (!valid || pos == null || pos.Lat == 0 && pos.Lng == 0)
+                {
+                    if (existing != null)
+                    {
+                        routes.Markers.Remove(existing);
+                        existing.Dispose();
+                    }
+                    return;
+                }
+
+                if (existing is GMapMarkerQuadGhost ghost)
+                {
+                    ghost.Position = pos;
+                    ghost.Heading = yaw;
+                    ghost.ToolTipText = tooltip;
+                }
+                else
+                {
+                    addMissionRouteMarker(new GMapMarkerQuadGhost(pos, yaw, color, id)
+                    {
+                        Tag = id,
+                        ToolTipText = tooltip,
+                        ToolTipMode = MarkerTooltipMode.OnMouseOver
+                    });
+                }
+            });
+        }
+
         private void addMissionRouteMarker(GMapMarker marker)
         {
             if (marker == null) return;
@@ -981,7 +1025,9 @@ namespace MissionPlanner.GCSViews
                 routes.Markers.InsertSorted(marker, Comparer<GMapMarker>.Create((a, b) =>
                 {
                     var bvalue = 0;
-                    if (b is GMapMarkerBoat)
+                    if (b is GMapMarkerQuadGhost) // ghosts draw below vehicle icons
+                        bvalue = -1;
+                    else if (b is GMapMarkerBoat)
                         bvalue = 0;
                     else if (b is GMapMarkerRover)
                         bvalue = 1;
@@ -990,7 +1036,9 @@ namespace MissionPlanner.GCSViews
                     else if (b is GMapMarkerQuad)
                         bvalue = 3;
 
-                    if (a is GMapMarkerBoat)
+                    if (a is GMapMarkerQuadGhost)
+                        return (-1).CompareTo(bvalue);
+                    else if (a is GMapMarkerBoat)
                         return 0.CompareTo(bvalue);
                     else if (a is GMapMarkerRover)
                         return 1.CompareTo(bvalue);
@@ -1102,6 +1150,12 @@ namespace MissionPlanner.GCSViews
         {
             if (route != null)
                 route.Points.Clear();
+
+            if (routeSim != null)
+                routeSim.Points.Clear();
+
+            if (routeVio != null)
+                routeVio.Points.Clear();
 
             if (MainV2.comPort.MAV.camerapoints != null)
                 MainV2.comPort.MAV.camerapoints.Clear();
@@ -3780,6 +3834,20 @@ namespace MissionPlanner.GCSViews
                             routes.Routes.Add(route);
                         }
 
+                        if (routeSim == null)
+                        {
+                            routeSim = new GMapRoute("tracksim")
+                                {Stroke = new Pen(Color.FromArgb(180, Color.Red), 2)};
+                            routes.Routes.Add(routeSim);
+                        }
+
+                        if (routeVio == null)
+                        {
+                            routeVio = new GMapRoute("trackvio")
+                                {Stroke = new Pen(Color.FromArgb(180, Color.Orange), 2)};
+                            routes.Routes.Add(routeVio);
+                        }
+
                         PointLatLng currentloc = new PointLatLng(MainV2.comPort.MAV.cs.lat, MainV2.comPort.MAV.cs.lng);
 
                         gMapControl1.HoldInvalidation = true;
@@ -3792,11 +3860,26 @@ namespace MissionPlanner.GCSViews
                                 route.Points.Count - numTrackLength);
                         }
 
+                        if (routeSim.Points.Count > numTrackLength)
+                            routeSim.Points.RemoveRange(0, routeSim.Points.Count - numTrackLength);
+
+                        if (routeVio.Points.Count > numTrackLength)
+                            routeVio.Points.RemoveRange(0, routeVio.Points.Count - numTrackLength);
+
                         // add new route point
                         if (MainV2.comPort.MAV.cs.lat != 0 && MainV2.comPort.MAV.cs.lng != 0)
                         {
                             route.Points.Add(currentloc);
                         }
+
+                        // append sim truth and vio track points
+                        if (MainV2.comPort.MAV.cs.simstateValid)
+                            routeSim.Points.Add(new PointLatLng(MainV2.comPort.MAV.cs.simlat,
+                                MainV2.comPort.MAV.cs.simlng));
+
+                        var violoc = MainV2.comPort.MAV.cs.VioLocation;
+                        if (MainV2.comPort.MAV.cs.vioValid && !(violoc.Lat == 0 && violoc.Lng == 0))
+                            routeVio.Points.Add(violoc);
 
                         if (!this.IsHandleCreated)
                             continue;
@@ -4252,6 +4335,43 @@ namespace MissionPlanner.GCSViews
                             {
                                 updateMapPosition(currentloc);
                                 updateMapZoom(17);
+                            }
+                        }
+
+                        {
+                            // sim truth and vio ghost markers
+                            var cs = MainV2.comPort.MAV.cs;
+
+                            addOrUpdateGhostMarker("SIM", cs.simstateValid, cs.SimLocation, cs.simyaw, Color.Red,
+                                "SIM (истина)\nLat: " + cs.simlat.ToString("0.0000000") +
+                                "\nLng: " + cs.simlng.ToString("0.0000000") +
+                                "\nYaw: " + cs.simyaw.ToString("0") + "°");
+
+                            var violocmark = cs.VioLocation;
+                            addOrUpdateGhostMarker("VIO", cs.vioValid, violocmark, cs.vioyaw, Color.Orange,
+                                "VIO\nLat: " + violocmark.Lat.ToString("0.0000000") +
+                                "\nLng: " + violocmark.Lng.ToString("0.0000000") +
+                                "\nYaw: " + cs.vioyaw.ToString("0") + "°");
+
+                            // vio local coords need the ekf origin, keep requesting it until received
+                            if (cs.vioValid && cs.EkfOrigin.Lat == 0 && cs.EkfOrigin.Lng == 0 &&
+                                lastoriginrequest.AddSeconds(5) < DateTime.Now &&
+                                MainV2.comPort.BaseStream != null && MainV2.comPort.BaseStream.IsOpen)
+                            {
+                                lastoriginrequest = DateTime.Now;
+                                try
+                                {
+                                    MainV2.comPort.sendPacket(new MAVLink.mavlink_command_long_t
+                                    {
+                                        command = (ushort) MAVLink.MAV_CMD.REQUEST_MESSAGE,
+                                        param1 = (float) MAVLink.MAVLINK_MSG_ID.GPS_GLOBAL_ORIGIN,
+                                        target_system = (byte) MainV2.comPort.MAV.sysid,
+                                        target_component = (byte) MainV2.comPort.MAV.compid
+                                    }, MainV2.comPort.MAV.sysid, MainV2.comPort.MAV.compid);
+                                }
+                                catch
+                                {
+                                }
                             }
                         }
 
@@ -5535,6 +5655,10 @@ namespace MissionPlanner.GCSViews
             {
                 routes.Routes.Clear();
                 routes.Routes.Add(route);
+                if (routeSim != null)
+                    routes.Routes.Add(routeSim);
+                if (routeVio != null)
+                    routes.Routes.Add(routeVio);
             });
         }
 
@@ -5668,7 +5792,14 @@ namespace MissionPlanner.GCSViews
         private void updateRoutePosition()
         {
             // not async
-            BeginInvoke((Action) delegate { gMapControl1.UpdateRouteLocalPosition(route); });
+            BeginInvoke((Action) delegate
+            {
+                gMapControl1.UpdateRouteLocalPosition(route);
+                if (routeSim != null)
+                    gMapControl1.UpdateRouteLocalPosition(routeSim);
+                if (routeVio != null)
+                    gMapControl1.UpdateRouteLocalPosition(routeVio);
+            });
         }
 
         private void zg1_DoubleClick(object sender, EventArgs e)
